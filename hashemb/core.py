@@ -28,7 +28,12 @@ class HashEmbeddingFunction(torch.autograd.Function):
         ctx.N = N
 
         emb = torch.from_numpy(emb_np)                     # (N, D) CPU
-        return emb + 0.0 * flow                            # zero contribution, ensures grad graph
+        # Grad connection is established by passing `flow` (requires_grad) as an
+        # input to apply(): autograd sets grad_fn on the outputs whenever any
+        # input requires grad. A custom Function's forward runs with autograd
+        # disabled, so `emb + 0.0 * flow` here would NOT build the graph — it
+        # only costs an extra N×D materialisation. Return `emb` directly.
+        return emb
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -40,7 +45,13 @@ class HashEmbeddingFunction(torch.autograd.Function):
         # Accumulate gradients into C++ grad_buffer (no update yet).
         ctx.table.scatter_add_grad(slot_np, grad_np)
 
-        return None, None, None, grad_output.sum().unsqueeze(0)
+        # `flow` is a dummy input used only to attach the autograd graph; its
+        # true gradient is zero (the forward output does not depend on it) and
+        # it is never consumed by any optimizer. Return a 1-element zeros
+        # instead of grad_output.sum() to avoid a full N×D reduction on every
+        # backward, while still populating _flow.grad (non-None) so callers /
+        # tests can confirm the autograd graph reached this backward.
+        return None, None, None, grad_output.new_zeros(1)
 
 
 class HashEmbedding(torch.nn.Module):
