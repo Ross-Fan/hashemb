@@ -146,9 +146,7 @@ HashTable::HashTable(int64_t initial_capacity_hint, bool decoupled_home) {
 }
 
 int64_t HashTable::find_or_create(const int64_t* keys, int32_t* slot_indices, int64_t n) {
-  // ── Step 1: Partition keys by bucket ─────────────────────────────
-  // bucket_groups[b] = vector of (original_index, key) for keys that
-  // hash to bucket b.  Negative keys are handled inline.
+  // Partition keys by bucket (no sort).  Negative keys → -1 inline.
   struct IndexedKey { int64_t idx; int64_t key; };
   std::vector<IndexedKey> bucket_groups[kNumBuckets];
   for (int b = 0; b < kNumBuckets; ++b) {
@@ -165,77 +163,49 @@ int64_t HashTable::find_or_create(const int64_t* keys, int32_t* slot_indices, in
     bucket_groups[b].push_back({i, key});
   }
 
-  // ── Step 2: Process each bucket in parallel ─────────────────────
-  // Each bucket has its own mutex, so 16 buckets can be processed
-  // concurrently.  slot_indices[] writes are non-overlapping (each key
-  // hashes to exactly one bucket).  num_entries_ is already atomic.
   std::atomic<int64_t> new_count{0};
 
   ThreadPool::instance().parallel_for(kNumBuckets, [&](size_t b) {
     auto& group = bucket_groups[b];
     if (group.empty()) return;
 
-    // Sort by key to group duplicates together (replaces unordered_map
-    // dedup — avoids per-key heap node allocation).
-    std::sort(group.begin(), group.end(),
-              [](const IndexedKey& a, const IndexedKey& b) {
-                return a.key < b.key;
-              });
-
-    // Build unique-key ranges: each range covers all entries in group[]
-    // that share the same key.  slot is filled in Pass 1/2 below.
-    struct KeyRange { int64_t key; int64_t start; int64_t end; int32_t slot; };
-    std::vector<KeyRange> ranges;
-    ranges.reserve(group.size() / 2 + 1);
-    int64_t i = 0;
-    while (i < static_cast<int64_t>(group.size())) {
-      int64_t start = i;
-      int64_t key = group[i].key;
-      while (i < static_cast<int64_t>(group.size()) && group[i].key == key)
-        ++i;
-      ranges.push_back({key, start, i, -1});
-    }
-
-    // ── Pass 1: shared (read) lock, resolve all existing keys
-    std::vector<int64_t> pending;  // indices into ranges[] needing insertion
+    // ── Phase A: shared lock, resolve existing keys (no sort, no dedup) ──
+    // Hits are written immediately; misses are collected for Phase B.  In
+    // steady state (all hits) Phase B is skipped entirely — zero sorting.
+    std::vector<IndexedKey> misses;
     {
       std::shared_lock lock(buckets_[b].mtx);
-      for (int64_t ri = 0; ri < static_cast<int64_t>(ranges.size()); ++ri) {
-        const int32_t* found = buckets_[b].find(ranges[ri].key);
+      for (const auto& ik : group) {
+        const int32_t* found = buckets_[b].find(ik.key);
         if (found) {
-          ranges[ri].slot = *found;
+          slot_indices[ik.idx] = *found;
         } else {
-          pending.push_back(ri);
+          misses.push_back(ik);
         }
       }
     }  // shared_lock released
 
-    // ── Pass 2: exclusive (write) lock, insert new keys in batch
-    if (!pending.empty()) {
+    if (misses.empty()) return;  // all hits — nothing to insert
+
+    // ── Phase B: unique lock, insert misses ──
+    // No dedup needed for correctness: the find() double-check maps every
+    // duplicate occurrence of a new key to the single slot created by the
+    // first occurrence.
+    {
       std::unique_lock lock(buckets_[b].mtx);
-      for (int64_t ri : pending) {
-        // Double-check (another thread may have inserted between passes)
-        const int32_t* found = buckets_[b].find(ranges[ri].key);
+      for (const auto& ik : misses) {
+        const int32_t* found = buckets_[b].find(ik.key);
         if (found) {
-          ranges[ri].slot = *found;
+          slot_indices[ik.idx] = *found;
           continue;
         }
-
         int32_t new_slot = static_cast<int32_t>(
             num_entries_.fetch_add(1, std::memory_order_acq_rel));
-
-        while (!buckets_[b].insert(ranges[ri].key, new_slot)) {
+        while (!buckets_[b].insert(ik.key, new_slot)) {
           buckets_[b].grow();
         }
-        ranges[ri].slot = new_slot;
+        slot_indices[ik.idx] = new_slot;
         new_count.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-
-    // ── Backfill: write slot_indices for all original indices
-    for (const auto& r : ranges) {
-      for (int64_t j = r.start; j < r.end; ++j) {
-        slot_indices[group[j].idx] = r.slot;
       }
     }
   });
