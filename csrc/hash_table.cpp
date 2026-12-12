@@ -24,7 +24,7 @@ bool Bucket::insert(int64_t key, int32_t slot_idx) {
   if (!has_insert_capacity()) return false;
 
   int32_t mask = capacity - 1;
-  int32_t home = static_cast<int32_t>(key) & mask;
+  int32_t home = home_of(key, mask, decoupled_home);
   int32_t idx = home;
   int32_t probe_dist = 0;
 
@@ -82,7 +82,7 @@ void Bucket::grow() {
 
     int64_t key = keys[i];
     int32_t slot = slot_indices[i];
-    int32_t home = static_cast<int32_t>(key) & new_mask;
+    int32_t home = home_of(key, new_mask, decoupled_home);
     int32_t idx = home;
     int32_t probe_dist = 0;
 
@@ -113,7 +113,7 @@ void Bucket::grow() {
 
 const int32_t* Bucket::find(int64_t key) const {
   int32_t mask = capacity - 1;
-  int32_t home = static_cast<int32_t>(key) & mask;
+  int32_t home = home_of(key, mask, decoupled_home);
   int32_t idx = home;
   int32_t probe_dist = 0;
 
@@ -131,7 +131,7 @@ const int32_t* Bucket::find(int64_t key) const {
 // HashTable
 // ---------------------------------------------------------------------------
 
-HashTable::HashTable(int64_t initial_capacity_hint) {
+HashTable::HashTable(int64_t initial_capacity_hint, bool decoupled_home) {
   // Per-bucket capacity = ceil(initial_capacity_hint / 16), rounded to power-of-2.
   int64_t per_bucket = (initial_capacity_hint + kNumBuckets - 1) / kNumBuckets;
   // Size for target max load factor.
@@ -140,6 +140,7 @@ HashTable::HashTable(int64_t initial_capacity_hint) {
   per_bucket = next_pow2(static_cast<int32_t>(per_bucket + 1));
 
   for (int i = 0; i < kNumBuckets; ++i) {
+    buckets_[i].decoupled_home = decoupled_home;
     buckets_[i].allocate(static_cast<int32_t>(per_bucket));
   }
 }
@@ -364,6 +365,51 @@ int32_t HashTable::insert_all(int bucket_idx, const int64_t* keys, int64_t n) {
         bucket_idx, (long)fail_count, (long)n, bucket.capacity);
   }
   return start_slot;
+}
+
+void HashTable::raw_find(const int64_t* keys, int32_t* slot_indices, int64_t n) const {
+  for (int64_t i = 0; i < n; ++i) {
+    int64_t k = keys[i];
+    int b = static_cast<int>(k & 0xF);
+    const int32_t* found = buckets_[b].find(k);
+    slot_indices[i] = found ? *found : -1;
+  }
+}
+
+ProbeDistanceStats HashTable::probe_distance_stats(int64_t hist_cap) const {
+  if (hist_cap <= 0) hist_cap = 65536;
+  ProbeDistanceStats st;
+  st.hist.assign(static_cast<size_t>(hist_cap + 1), 0);
+  st.bucket_size.assign(kNumBuckets, 0);
+  st.bucket_cap.assign(kNumBuckets, 0);
+
+  int64_t total = 0;
+  int64_t max_dist = 0;
+  double sum = 0.0;
+
+  for (int b = 0; b < kNumBuckets; ++b) {
+    std::shared_lock lock(buckets_[b].mtx);
+    const Bucket& bk = buckets_[b];
+    st.bucket_cap[b] = bk.capacity;
+    int64_t live = 0;
+    for (int32_t i = 0; i < bk.capacity; ++i) {
+      if (bk.keys[i] == -1) continue;
+      ++live;
+      int32_t d = bk.dists[i];
+      if (d < 0) d = 0;
+      if (d > max_dist) max_dist = d;
+      sum += d;
+      int64_t bin = (d < hist_cap) ? d : hist_cap;
+      st.hist[bin]++;
+    }
+    st.bucket_size[b] = live;
+    total += live;
+  }
+
+  st.n_entries = total;
+  st.max_dist = max_dist;
+  st.mean_dist = (total > 0) ? (sum / static_cast<double>(total)) : 0.0;
+  return st;
 }
 
 }  // namespace hashemb

@@ -1,9 +1,13 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <vector>
 #include <string>
 #include "embedding_table.h"
+#include "hash_table.h"
 
 namespace py = pybind11;
 namespace hashemb {
@@ -24,6 +28,125 @@ inline OptimizerConfig config_from_kwargs(const std::string& opt,
     cfg.eps = eps;
   }
   return cfg;
+}
+
+// ===========================================================================
+// Probe-distance benchmark (diagnostic).
+// Inserts the key range [start, start+n) into a bare HashTable (no embedding
+// storage), so it can be run at scales like 1e8 without allocating embeddings.
+// Returns the probe-distance distribution (== successful-lookup cost).
+// ===========================================================================
+
+inline uint64_t finalize64(uint64_t z) {
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+inline uint64_t splitmix64(uint64_t& state) {
+  return finalize64(state += 0x9e3779b97f4a7c15ULL);
+}
+
+// `random_mode=true` fills keys with pseudo-random non-negative int64 values
+// (via splitmix64) instead of the sequential range [start, start+n), to test
+// how a non-uniform-with-stride key distribution affects collisions.
+inline py::dict bench_hash_probe_range(int64_t start, int64_t n,
+                                        int64_t batch_size,
+                                        int64_t initial_capacity,
+                                        int64_t hist_cap,
+                                        bool random_mode,
+                                        bool decoupled,
+                                        int64_t n_queries) {
+  if (batch_size <= 0) batch_size = 1 << 20;
+  if (initial_capacity <= 0) initial_capacity = n;
+  if (hist_cap <= 0) hist_cap = 65536;
+
+  HashTable ht(initial_capacity, decoupled);
+  std::vector<int64_t> kbuf(static_cast<size_t>(batch_size));
+  std::vector<int32_t> slots(static_cast<size_t>(batch_size));
+
+  uint64_t rng_state = static_cast<uint64_t>(start);  // deterministic seed
+  auto t0 = std::chrono::steady_clock::now();
+  for (int64_t off = 0; off < n; off += batch_size) {
+    int64_t m = std::min(batch_size, n - off);
+    if (random_mode) {
+      for (int64_t i = 0; i < m; ++i) {
+        // 63-bit non-negative; HashTable skips negative keys.
+        kbuf[i] = static_cast<int64_t>(splitmix64(rng_state) >> 1);
+      }
+    } else {
+      for (int64_t i = 0; i < m; ++i) kbuf[i] = start + off + i;
+    }
+    ht.find_or_create(kbuf.data(), slots.data(), m);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  double insert_s = std::chrono::duration<double>(t1 - t0).count();
+
+  // ── Lookup timing: query existing keys in random order (all hits) ──
+  // find_only partitions by bucket then probes under shared locks; it does
+  // NOT sort or insert, so its cost is dominated by the probe walks. The
+  // legacy-vs-decoupled delta therefore isolates the probe-distance effect.
+  double lookup_s = -1.0;
+  double raw_find_s = -1.0;
+  int64_t lookup_miss = 0;
+  if (n_queries > 0 && n > 0) {
+    std::vector<int64_t> query(static_cast<size_t>(n_queries));
+    std::vector<int32_t> qslots(static_cast<size_t>(n_queries));
+    uint64_t qstate = 0x12345678ABCDEF01ULL;
+    for (int64_t i = 0; i < n_queries; ++i) {
+      uint64_t idx = splitmix64(qstate) % static_cast<uint64_t>(n);
+      if (random_mode) {
+        // Reproduce the idx-th inserted key: output(idx) = finalize(seed+(idx+1)*C).
+        uint64_t x = static_cast<uint64_t>(start) +
+                     (idx + 1) * 0x9e3779b97f4a7c15ULL;
+        query[i] = static_cast<int64_t>(finalize64(x) >> 1);
+      } else {
+        query[i] = start + static_cast<int64_t>(idx);
+      }
+    }
+    // find_only: partitioned + shared-lock, the "real" pipeline cost.
+    auto q0 = std::chrono::steady_clock::now();
+    ht.find_only(query.data(), qslots.data(), n_queries);
+    auto q1 = std::chrono::steady_clock::now();
+    lookup_s = std::chrono::duration<double>(q1 - q0).count();
+    for (int64_t i = 0; i < n_queries; ++i)
+      if (qslots[i] < 0) ++lookup_miss;
+
+    // raw_find: no partition/sort/locks — pure probe walk in insertion order.
+    // Isolates probe+memory cost from pipeline overhead.
+    auto r0 = std::chrono::steady_clock::now();
+    ht.raw_find(query.data(), qslots.data(), n_queries);
+    auto r1 = std::chrono::steady_clock::now();
+    raw_find_s = std::chrono::duration<double>(r1 - r0).count();
+  }
+
+  ProbeDistanceStats st = ht.probe_distance_stats(hist_cap);
+
+  auto np_hist = py::array_t<int64_t>(static_cast<ssize_t>(st.hist.size()));
+  std::memcpy(np_hist.request().ptr, st.hist.data(),
+              sizeof(int64_t) * st.hist.size());
+  auto np_bsize = py::array_t<int64_t>(static_cast<ssize_t>(st.bucket_size.size()));
+  std::memcpy(np_bsize.request().ptr, st.bucket_size.data(),
+              sizeof(int64_t) * st.bucket_size.size());
+  auto np_bcap = py::array_t<int64_t>(static_cast<ssize_t>(st.bucket_cap.size()));
+  std::memcpy(np_bcap.request().ptr, st.bucket_cap.data(),
+              sizeof(int64_t) * st.bucket_cap.size());
+
+  py::dict d;
+  d["n_entries"] = st.n_entries;
+  d["num_entries"] = ht.num_entries();
+  d["max_dist"] = st.max_dist;
+  d["mean_dist"] = st.mean_dist;
+  d["hist"] = np_hist;
+  d["hist_cap"] = hist_cap;
+  d["bucket_size"] = np_bsize;
+  d["bucket_cap"] = np_bcap;
+  d["insert_s"] = insert_s;
+  d["lookup_s"] = lookup_s;
+  d["raw_find_s"] = raw_find_s;
+  d["lookup_miss"] = lookup_miss;
+  d["n_queries"] = n_queries;
+  return d;
 }
 
 // ===========================================================================
@@ -243,6 +366,18 @@ class PyHashEmbedding {
 
 PYBIND11_MODULE(_hashemb_cpp, m) {
   m.doc() = "HashEmb C++ extension";
+
+  // Diagnostic: probe-distance distribution for a bare hash table (no
+  // embedding storage). Inserts keys [start, start+n) and reports the
+  // distance-from-home histogram (== successful-lookup probe cost).
+  m.def("bench_hash_probe_range", &hashemb::bench_hash_probe_range,
+        py::arg("start"), py::arg("n"),
+        py::arg("batch_size") = 0,
+        py::arg("initial_capacity") = 0,
+        py::arg("hist_cap") = 65536,
+        py::arg("random_mode") = false,
+        py::arg("decoupled") = false,
+        py::arg("n_queries") = 0);
 
   py::class_<hashemb::PyHashEmbedding>(m, "HashEmbeddingTable")
       .def(py::init<int64_t, int32_t, std::string, float, float, float, float, int64_t, float>(),
